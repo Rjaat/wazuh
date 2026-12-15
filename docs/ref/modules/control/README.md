@@ -237,8 +237,10 @@ dropped. A restart does not wait for a unit that is starting or reloading, becau
 that and systemd restarts the unit from either state. It does wait for a unit that is stopping: the stop ends
 with the unit `inactive` and no daemon running, and the request is then ignored instead of undoing the stop.
 
-A manager daemon runs when a `var/run/wazuh-manager-*.pid` names a live process whose executable
-(`/proc/<pid>/exe`) is inside the installation, so a stale pid file whose pid was reused does not count. An
+A manager daemon runs when a `var/run/<daemon>-<pid>.pid` of a manager daemon holds the pid of a live process
+that runs as `wazuh-manager` and whose command line names that daemon (with `_` for `-` for the Python daemons),
+the rule `wazuh-manager-control` follows before it signals a pid, so a stale pid file whose pid was reused does
+not count. The helper cannot use `/proc/<pid>/exe`: the request unit's capability set has no `CAP_SYS_PTRACE`. An
 ignored request ends with `wazuh-manager-service-control: the manager is not running; <action> request ignored`
 in the oneshot's journal, and the unit succeeds: a stale request never starts a stopped manager. With the unit
 `inactive` or `failed`, the helper looks again after the check, and a manager stopped by hand meanwhile ends the

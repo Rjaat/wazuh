@@ -250,32 +250,30 @@ static void remove_home(const char *home)
     assert_int_equal(system(command), 0);
 }
 
-/* Starts <home>/bin/sleep, a copy of the system's, and waits until its executable is the copy. */
-static pid_t start_sleep_in_home(const char *home)
+/* Starts a process whose command line is `<name> 30` (a sleep) and waits until /proc shows it. */
+static pid_t start_named(const char *name)
 {
-    char command[3 * PATH_MAX];
-    char copy[PATH_MAX];
-    snprintf(copy, sizeof(copy), "%s/bin/sleep", home);
-    snprintf(command, sizeof(command), "cp \"$(command -v sleep)\" '%s'", copy);
-    assert_int_equal(system(command), 0);
-
     const pid_t pid = fork();
     assert_true(pid >= 0);
     if (pid == 0) {
-        char *const arguments[] = {copy, "30", NULL};
-        execv(copy, arguments);
+        char *const arguments[] = {(char *)name, "30", NULL};
+        execvp("sleep", arguments);
         _exit(EXIT_FAILURE);
     }
 
-    char link_path[64];
-    char executable[PATH_MAX] = {0};
-    snprintf(link_path, sizeof(link_path), "/proc/%d/exe", (int)pid);
-    for (int attempt = 0; attempt < 200 && strcmp(executable, copy) != 0; ++attempt) {
+    char path[64];
+    char command[256] = {0};
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    for (int attempt = 0; attempt < 200 && strcmp(command, name) != 0; ++attempt) {
         usleep(10000);
-        const ssize_t length = readlink(link_path, executable, sizeof(executable) - 1);
-        executable[length > 0 ? length : 0] = '\0';
+        FILE *stream = fopen(path, "r");
+        if (stream != NULL) {
+            const size_t length = fread(command, 1, sizeof(command) - 1, stream);
+            command[length] = '\0';
+            fclose(stream);
+        }
     }
-    assert_string_equal(executable, copy);
+    assert_string_equal(command, name);
     return pid;
 }
 
@@ -291,26 +289,32 @@ static void test_manager_running_without_pid_files(void **state)
     char home[PATH_MAX];
     make_home(home);
 
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
     char run_path[PATH_MAX];
     assert_true(snprintf(run_path, sizeof(run_path), "%s/var/run", home) < (int)sizeof(run_path));
     assert_int_equal(rmdir(run_path), 0);
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
     remove_home(home);
 }
 
-/* A live process whose executable is outside the home (this test) is not a manager daemon. */
-static void test_manager_running_requires_executable_inside_home(void **state)
+/* A live process whose command line does not name the pid file's daemon (this test) is not a manager daemon. */
+static void test_manager_running_requires_the_daemon_on_the_command_line(void **state)
 {
     (void)state;
     char home[PATH_MAX];
     make_home(home);
 
     write_pid_file(home, "wazuh-manager-remoted-1.pid", getpid());
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
+    /* Nor is another daemon's process. */
+    const pid_t pid = start_named("wazuh-manager-remoted");
+    write_pid_file(home, "wazuh-manager-db-1.pid", pid);
+    assert_false(manager_running(home, geteuid()));
+
+    stop_child(pid);
     remove_home(home);
 }
 
@@ -327,7 +331,7 @@ static void test_manager_running_ignores_dead_pid(void **state)
     }
     waitpid(pid, NULL, 0);
     write_pid_file(home, "wazuh-manager-remoted-1.pid", pid);
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
     remove_home(home);
 }
@@ -337,54 +341,70 @@ static void test_manager_running_ignores_garbage_and_other_files(void **state)
     (void)state;
     char home[PATH_MAX];
     make_home(home);
-    const pid_t pid = start_sleep_in_home(home);
+    const pid_t pid = start_named("wazuh-manager-remoted");
 
     char content[32];
     snprintf(content, sizeof(content), "%dx\n", (int)pid);
-    write_file(home, "var/run/wazuh-manager-db-1.pid", content);
-    write_file(home, "var/run/wazuh-manager-analysisd-1.pid", "not a pid\n");
-    write_file(home, "var/run/wazuh-manager-authd-1.pid", "");
-    write_file(home, "var/run/wazuh-manager-apid-1.pid", "-1\n");
+    write_file(home, "var/run/wazuh-manager-remoted-1.pid", content);
+    write_file(home, "var/run/wazuh-manager-remoted-2.pid", "not a pid\n");
+    write_file(home, "var/run/wazuh-manager-remoted-3.pid", "");
+    write_file(home, "var/run/wazuh-manager-remoted-4.pid", "-1\n");
+    write_file(home, "var/run/wazuh-manager-remoted-5.pid", "4294967295\n");
     write_pid_file(home, "other-daemon-1.pid", pid);
     write_pid_file(home, "wazuh-manager-remoted.lock", pid);
-    write_file(home, "var/run/wazuh-manager-db-2.pid", "4294967295\n");
-    /* A live pid without an executable to read: kthreadd. */
+    /* Not <daemon>-<pid>.pid. */
+    write_pid_file(home, "wazuh-manager-remoted.pid", pid);
+    write_pid_file(home, "wazuh-manager-remoted-.pid", pid);
+    write_pid_file(home, "wazuh-manager-remoted-1x.pid", pid);
+    /* A live pid with an empty command line: kthreadd. */
     write_pid_file(home, "wazuh-manager-clusterd-2.pid", 2);
     /* A link is not followed, even to a valid pid file, and a FIFO is not read (it would block). */
     char path[PATH_MAX];
     char target[PATH_MAX];
     write_pid_file(home, "valid", pid);
     assert_true(snprintf(target, sizeof(target), "%s/var/run/valid", home) < (int)sizeof(target));
-    assert_true(snprintf(path, sizeof(path), "%s/var/run/wazuh-manager-modulesd-1.pid", home) < (int)sizeof(path));
+    assert_true(snprintf(path, sizeof(path), "%s/var/run/wazuh-manager-remoted-6.pid", home) < (int)sizeof(path));
     assert_int_equal(symlink(target, path), 0);
-    assert_true(snprintf(path, sizeof(path), "%s/var/run/wazuh-manager-authd-2.pid", home) < (int)sizeof(path));
+    assert_true(snprintf(path, sizeof(path), "%s/var/run/wazuh-manager-remoted-7.pid", home) < (int)sizeof(path));
     assert_int_equal(mkfifo(path, 0600), 0);
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
     stop_child(pid);
     remove_home(home);
 }
 
-static void test_manager_running_finds_a_daemon_of_this_installation(void **state)
+static void test_manager_running_finds_a_daemon_of_the_service_account(void **state)
 {
     (void)state;
     char home[PATH_MAX];
     make_home(home);
-    const pid_t pid = start_sleep_in_home(home);
+    const pid_t pid = start_named("wazuh-manager-remoted");
 
     write_pid_file(home, "wazuh-manager-remoted-1.pid", pid);
-    assert_true(manager_running(home));
+    assert_true(manager_running(home, geteuid()));
 
-    /* A home whose path is a prefix of this one's (<base>/manage) does not match. */
-    char prefix[PATH_MAX];
-    snprintf(prefix, sizeof(prefix), "%.*s", (int)(strlen(home) - 1), home);
-    make_tree(prefix);
-    write_pid_file(prefix, "wazuh-manager-remoted-1.pid", pid);
-    assert_false(manager_running(prefix));
+    /* The process must run as the service account, and that account must be known. */
+    assert_false(manager_running(home, geteuid() + 1));
+    assert_false(manager_running(home, (uid_t)-1));
 
     stop_child(pid);
-    assert_false(manager_running(home));
+    assert_false(manager_running(home, geteuid()));
 
+    remove_home(home);
+}
+
+/* The Python daemons run a script named with underscores. */
+static void test_manager_running_finds_a_python_daemon(void **state)
+{
+    (void)state;
+    char home[PATH_MAX];
+    make_home(home);
+    const pid_t pid = start_named("/framework/scripts/wazuh_manager_apid.py");
+
+    write_pid_file(home, "wazuh-manager-apid-1.pid", pid);
+    assert_true(manager_running(home, geteuid()));
+
+    stop_child(pid);
     remove_home(home);
 }
 
@@ -394,15 +414,15 @@ static void test_still_running_after_the_check(void **state)
     (void)state;
     char home[PATH_MAX];
     make_home(home);
-    const pid_t pid = start_sleep_in_home(home);
+    const pid_t pid = start_named("wazuh-manager-remoted");
     write_pid_file(home, "wazuh-manager-remoted-1.pid", pid);
 
-    assert_true(still_running(NULL));
-    assert_true(still_running(home));
+    assert_true(still_running(NULL, geteuid()));
+    assert_true(still_running(home, geteuid()));
 
     stop_child(pid);
-    assert_true(still_running(NULL));
-    assert_false(still_running(home));
+    assert_true(still_running(NULL, geteuid()));
+    assert_false(still_running(home, geteuid()));
 
     remove_home(home);
 }
@@ -465,10 +485,11 @@ int main(void)
         cmocka_unit_test(test_unknown_state_is_inactive_only_in_request_unit),
         cmocka_unit_test(test_request_step_table),
         cmocka_unit_test(test_manager_running_without_pid_files),
-        cmocka_unit_test(test_manager_running_requires_executable_inside_home),
+        cmocka_unit_test(test_manager_running_requires_the_daemon_on_the_command_line),
         cmocka_unit_test(test_manager_running_ignores_dead_pid),
         cmocka_unit_test(test_manager_running_ignores_garbage_and_other_files),
-        cmocka_unit_test(test_manager_running_finds_a_daemon_of_this_installation),
+        cmocka_unit_test(test_manager_running_finds_a_daemon_of_the_service_account),
+        cmocka_unit_test(test_manager_running_finds_a_python_daemon),
         cmocka_unit_test(test_still_running_after_the_check),
         cmocka_unit_test(test_install_paths_are_derived_independently),
         cmocka_unit_test(test_check_verdict_requires_a_clean_exit),

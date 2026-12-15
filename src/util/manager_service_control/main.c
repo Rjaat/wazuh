@@ -237,14 +237,71 @@ static bool in_request_unit(void)
     return found;
 }
 
+/* The effective uid of a live process, from the Uid: line of its /proc status; (uid_t)-1 when it cannot be read. */
+static uid_t process_euid(long pid)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/status", pid);
+    FILE *status = fopen(path, "re");
+    if (status == NULL) {
+        return (uid_t)-1;
+    }
+
+    unsigned long effective = (unsigned long)-1;
+    char line[256];
+    while (fgets(line, sizeof(line), status) != NULL) {
+        if (sscanf(line, "Uid: %*u %lu", &effective) == 1) {
+            break;
+        }
+    }
+    fclose(status);
+    return (uid_t)effective;
+}
+
+/* Whether the command line of a live process names the daemon, as written or with '_' for '-' (the Python daemons). */
+static bool process_names_daemon(long pid, const char *daemon)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char command[4096];
+    const ssize_t length = read(fd, command, sizeof(command) - 1);
+    close(fd);
+    if (length <= 0) {
+        return false;
+    }
+    for (ssize_t i = 0; i < length; ++i) {
+        if (command[i] == '\0') {
+            command[i] = ' ';
+        }
+    }
+    command[length] = '\0';
+
+    char underscored[NAME_MAX + 1];
+    snprintf(underscored, sizeof(underscored), "%s", daemon);
+    for (char *c = underscored; *c != '\0'; ++c) {
+        if (*c == '-') {
+            *c = '_';
+        }
+    }
+    return strstr(command, daemon) != NULL || strstr(command, underscored) != NULL;
+}
+
 /*
- * Whether a manager daemon runs: a <home>/var/run/wazuh-manager-*.pid names a live process that executes from
- * inside <home>. The executable check keeps a stale pid file whose pid was reused from counting.
+ * Whether a manager daemon runs: a <home>/var/run/<daemon>-<pid>.pid of a manager daemon holds the pid of a live
+ * process that runs as the service account and whose command line names that daemon. This is the rule
+ * wazuh-manager-control follows before it signals a pid (may_signal), so a stale pid file whose pid was reused
+ * does not count. Not /proc/<pid>/exe: the request unit's capability set has no CAP_SYS_PTRACE, and without it
+ * root cannot read that link of another user's process.
  */
-static bool manager_running(const char *home_path)
+static bool manager_running(const char *home_path, uid_t manager)
 {
     char run_path[PATH_MAX];
-    if (snprintf(run_path, sizeof(run_path), "%s/var/run", home_path) >= (int)sizeof(run_path)) {
+    if (manager == (uid_t)-1 ||
+        snprintf(run_path, sizeof(run_path), "%s/var/run", home_path) >= (int)sizeof(run_path)) {
         return false;
     }
 
@@ -253,7 +310,6 @@ static bool manager_running(const char *home_path)
         return false;
     }
 
-    const size_t home_length = strlen(home_path);
     bool found = false;
     struct dirent *entry;
     while (!found && (entry = readdir(directory)) != NULL) {
@@ -263,6 +319,15 @@ static bool manager_running(const char *home_path)
             strcmp(name + length - strlen(".pid"), ".pid") != 0) {
             continue;
         }
+
+        /* <daemon>-<pid>.pid: the daemon is what precedes the last dash. */
+        char daemon[NAME_MAX + 1];
+        snprintf(daemon, sizeof(daemon), "%.*s", (int)(length - strlen(".pid")), name);
+        char *dash = strrchr(daemon, '-');
+        if (dash == NULL || dash[1] == '\0' || dash[1 + strspn(dash + 1, "0123456789")] != '\0') {
+            continue;
+        }
+        *dash = '\0';
 
         char pid_path[PATH_MAX];
         if (snprintf(pid_path, sizeof(pid_path), "%s/%s", run_path, name) >= (int)sizeof(pid_path)) {
@@ -291,15 +356,7 @@ static bool manager_running(const char *home_path)
             continue;
         }
 
-        char link_path[64];
-        char executable[PATH_MAX];
-        snprintf(link_path, sizeof(link_path), "/proc/%ld/exe", pid);
-        const ssize_t executable_length = readlink(link_path, executable, sizeof(executable) - 1);
-        if (executable_length <= 0) {
-            continue;
-        }
-        executable[executable_length] = '\0';
-        found = strncmp(executable, home_path, home_length) == 0 && executable[home_length] == '/';
+        found = process_euid(pid) == manager && process_names_daemon(pid, daemon);
     }
 
     closedir(directory);
@@ -538,9 +595,9 @@ static const char *check_failed_message(const char *action)
  * check, which takes a while, is over. home_path is NULL when the unit was active: systemd then knows the
  * manager's state itself.
  */
-static bool still_running(const char *home_path)
+static bool still_running(const char *home_path, uid_t manager)
 {
-    return home_path == NULL || manager_running(home_path);
+    return home_path == NULL || manager_running(home_path, manager);
 }
 
 /*
@@ -548,13 +605,14 @@ static bool still_running(const char *home_path)
  * home_path set (inactive unit, manager daemons running outside it) the request is ignored when no manager
  * daemon runs any more: the manager was stopped by hand during the check, and this would start it again.
  */
-static void execute_systemctl(const char *control_path, const char *verb, const char *action, const char *home_path)
+static void execute_systemctl(const char *control_path, const char *verb, const char *action, const char *home_path,
+                              uid_t manager)
 {
     if (!run_check(control_path)) {
         fail(check_failed_message(action));
     }
 
-    if (!still_running(home_path)) {
+    if (!still_running(home_path, manager)) {
         dprintf(STDERR_FILENO,
                 "%s: the manager was stopped during the check; %s request ignored\n",
                 PROGRAM_NAME,
@@ -622,10 +680,10 @@ int main(int argc, char **argv)
         const bool request_unit = in_request_unit();
         for (int attempt = 0; attempt < ACTIVE_WAIT_SECONDS; ++attempt) {
             const service_state_t state = service_state(request_unit);
-            const bool running = request_unit && state == SERVICE_INACTIVE && manager_running(home_path);
+            const bool running = request_unit && state == SERVICE_INACTIVE && manager_running(home_path, allowed_uid);
             switch (request_step(argv[1], state, request_unit, running)) {
                 case STEP_SYSTEMCTL:
-                    execute_systemctl(control_path, argv[1], argv[1], running ? home_path : NULL);
+                    execute_systemctl(control_path, argv[1], argv[1], running ? home_path : NULL, allowed_uid);
                     break;
                 case STEP_START:
                     dprintf(STDERR_FILENO,
@@ -633,7 +691,7 @@ int main(int argc, char **argv)
                             "it\n",
                             PROGRAM_NAME,
                             MANAGER_SERVICE);
-                    execute_systemctl(control_path, "start", argv[1], home_path);
+                    execute_systemctl(control_path, "start", argv[1], home_path, allowed_uid);
                     break;
                 case STEP_CONTROL:
                     execute_control(control_path, argv[1]);
