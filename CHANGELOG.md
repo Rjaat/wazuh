@@ -1,6 +1,14 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## [v4.14.14]
+
+### Manager
+
+#### Fixed
+
+- Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. The replies are now queued and sent by the network thread, like the other messages to agents, and replies that cannot be delivered are logged at debug level.
+
 ## [v4.14.13]
 
 ### Manager
