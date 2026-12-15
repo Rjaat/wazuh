@@ -38,7 +38,7 @@ group. The paths are `CONTROL_SOCK` in `src/shared/include/defs.h`; the framewor
 |---------|----------|---------|
 | `restart` | `ok accepted` | With systemd, the request file is written and systemd runs the helper next; without systemd, `wazuh-manager-service-control` validated the request and is about to restart the manager |
 | `reload` | `ok accepted` | Same, for a reload |
-| `restart` / `reload` | `err Service control request unit not active` | With systemd: the action's path unit is not active, so nothing would act on a request, typically because the manager was not started with `systemctl` (logged at `ERROR` level) |
+| `restart` / `reload` | `err Service control request unit not active` | With systemd: the action's path unit is not active, so nothing would act on a request: it was stopped, or never started (a package installed while systemd was not running). Start it with `systemctl start wazuh-manager-service-control-<action>.path` (logged at `ERROR` level) |
 | `restart` / `reload` | `err Cannot write service control request` | With systemd: modulesd could not create the request file in `var/service-control/` (logged at `ERROR` level) |
 | `restart` / `reload` | `err Service control rejected action` | Without systemd: the helper refused the request, or did not confirm it within 5 seconds |
 | `restart` / `reload` | `err Cannot create service control pipe`, `err Cannot fork` | Without systemd: modulesd could not start the helper |
@@ -213,11 +213,14 @@ next to `wazuh-manager.service`, turn the file into a root run of the helper:
 The path units watch whenever the host is up, whether `wazuh-manager.service` is active or not: the packages
 (and a source installation) enable and start them, `WantedBy=multi-user.target`, while the manager unit itself
 stays not enabled. `wazuh-manager.service` still has `Wants=` on them, so a manager start pulls them in if they
-were disabled, and they are `After=` it, so at boot an enabled manager's `ExecStartPre` runs first. That
-`ExecStartPre` removes both request files, so a request left over from before a reboot or a crash does not
-restart a manager that has just started. There is one pending request per action: requests that arrive while
-the helper runs trigger it once more when it ends, not once each, unless a restart is under way: the manager's
-`ExecStartPre` drops them.
+were disabled. They are not ordered after it: they are ordinary path units, active before the manager starts, so
+a request made while `wazuh-manager.service` is still `activating` (the Server API is up early in the start) is
+accepted. The manager's `ExecStartPre` removes both request files, which drops a request left over from before
+that start. At boot the path units are active first, so a request that survived a reboot or a crash (the request
+unit removes the file as soon as it starts, so this needs a crash within that instant) can reach the helper while
+the manager starts: a restart then restarts it once, a reload reloads it once it is `active`. There is one pending
+request per action: requests that arrive while the helper runs trigger it once more when it ends, not once each,
+unless a restart is under way: the manager's `ExecStartPre` drops them.
 
 Run from `wazuh-manager-service-control@<action>.service` (its own `/proc/self/cgroup` names that unit), the
 helper never runs `wazuh-manager-control` itself: the daemons it started would live in the oneshot's cgroup,
