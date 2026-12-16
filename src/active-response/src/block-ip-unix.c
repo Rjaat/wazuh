@@ -214,9 +214,169 @@ firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, c
 // LINUX: iptables/ip6tables implementation
 // ============================================================================
 
+/* block-ip's rules go in a chain of its own, jumped to from INPUT and FORWARD: a rule there is block-ip's by
+ * where it is, so an identical rule of the administrator in another chain is neither taken for it nor removed.
+ * Plain chains work with every iptables, with no match extension or kernel module. */
+#define IPTABLES_CHAIN "wazuh-active-response"
+
+/* What `iptables -S <chain>` shows of the jump to block-ip's chain */
+typedef struct {
+    const char *jump;  // the jump as listed: "-A <chain> -j wazuh-active-response"
+    bool first;        // it is the first rule
+    int copies;        // times it is there
+} iptables_listing_t;
+
+/* Exit status of an iptables command (0 success; for -C, 1 the rule is not there), -1 if it could not run.
+ * Tried again while the xtables lock is busy (4). With listing, what a -S of its chain shows of the jump. */
+static int iptables_status(const char *iptables, char **cmd, iptables_listing_t *listing) {
+    char buffer[OS_MAXSTR];
+    int status = -1;
+
+    for (int attempt = 1; attempt <= AR_COMMAND_ATTEMPTS; attempt++) {
+        wfd_t *wfd = wpopenv(iptables, cmd, W_BIND_STDOUT | W_BIND_STDERR);
+        bool listed_rule = false;
+
+        if (!wfd) {
+            return -1;
+        }
+
+        if (listing) {
+            listing->first = false;
+            listing->copies = 0;
+        }
+
+        // Read to the end: a command writing to a closed pipe dies by SIGPIPE
+        while (fgets(buffer, sizeof(buffer), wfd->file_out)) {
+            if (listing && strncmp(buffer, "-A ", 3) == 0) {
+                // iptables 1.4.7 (RHEL 6) ends each listed rule with a space
+                size_t len = strlen(buffer);
+                while (len > 0 && isspace((unsigned char)buffer[len - 1])) {
+                    buffer[--len] = '\0';
+                }
+                bool is_jump = strcmp(buffer, listing->jump) == 0;
+
+                if (!listed_rule) {
+                    listing->first = is_jump;
+                    listed_rule = true;
+                }
+                listing->copies += is_jump;
+            }
+        }
+
+        int wstatus = wpclose(wfd);
+        status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+
+        if (status != 4 || attempt == AR_COMMAND_ATTEMPTS) {
+            break;
+        }
+        sleep(attempt);
+    }
+
+    return status;
+}
+
+/* Puts the jump first in one iptables-restore transaction: its copies deleted by their rule and one inserted at
+ * the top, with no moment without it, and no position that could name another rule. If the chain no longer has
+ * those copies, a delete fails and the whole transaction with it, changing nothing. */
+static int iptables_jump_move(const char *restore, const char *chain, int copies) {
+    char *restore_cmd[] = {(char *)restore, "--noflush", NULL};
+    char buffer[OS_MAXSTR];
+    int status = -1;
+
+    for (int attempt = 1; attempt <= AR_COMMAND_ATTEMPTS; attempt++) {
+        wfd_t *wfd = wpopenv(restore, restore_cmd, W_BIND_STDIN | W_BIND_STDOUT | W_BIND_STDERR);
+
+        if (!wfd) {
+            return -1;
+        }
+
+        /* A restore that already exited (as one that could not start) would kill block-ip with SIGPIPE, leaving
+         * its lock behind: the write fails instead, and so does the restore's exit status */
+        void (*previous_handler)(int) = signal(SIGPIPE, SIG_IGN);
+
+        fprintf(wfd->file_in, "*filter\n");
+        for (int i = 0; i < copies; i++) {
+            fprintf(wfd->file_in, "-D %s -j %s\n", chain, IPTABLES_CHAIN);
+        }
+        fprintf(wfd->file_in, "-I %s -j %s\nCOMMIT\n", chain, IPTABLES_CHAIN);
+        fclose(wfd->file_in);
+        wfd->file_in = NULL;
+        signal(SIGPIPE, previous_handler);
+
+        while (fgets(buffer, sizeof(buffer), wfd->file_out));
+
+        int wstatus = wpclose(wfd);
+        status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+
+        if (status != 4 || attempt == AR_COMMAND_ATTEMPTS) {
+            break;
+        }
+        sleep(attempt);
+    }
+
+    return status;
+}
+
+/* Where the jump to block-ip's chain is after trying to make it the first rule of a chain */
+typedef enum {
+    JUMP_FIRST,      // the first rule
+    JUMP_BELOW,      // there, but below other rules: block-ip's rules apply after those
+    JUMP_MISSING,    // not there: block-ip's rules do not apply on that chain
+    JUMP_UNKNOWN     // the chain could not be listed
+} iptables_jump_t;
+
+/* Makes the jump to block-ip's chain the first rule of chain, as each block was before it had a chain: a rule
+ * put above it later (an ACCEPT for a port) would let a blocked address through */
+static iptables_jump_t iptables_jump_first(const char *iptables, const char *restore_name, const char *chain,
+                                           const char *argv0) {
+    char jump[OS_SIZE_256];
+    char *list_cmd[] = {(char *)iptables, "-S", (char *)chain, NULL};
+    char *insert_cmd[] = {(char *)iptables, "-I", (char *)chain, "-j", IPTABLES_CHAIN, NULL};
+    char *restore = NULL;
+    char log_msg[OS_MAXSTR];
+
+    snprintf(jump, sizeof(jump), "-A %s -j %s", chain, IPTABLES_CHAIN);
+    iptables_listing_t listing = {.jump = jump};
+
+    if (iptables_status(iptables, list_cmd, &listing) != 0) {
+        return JUMP_UNKNOWN;
+    }
+
+    // Extra copies, left by a move that could not run, are removed by the next one
+    if (listing.first && listing.copies == 1) {
+        return JUMP_FIRST;
+    }
+
+    if (listing.copies == 0) {
+        return execute_command_with_retry(argv0, iptables, insert_cmd) == OS_SUCCESS ? JUMP_FIRST : JUMP_MISSING;
+    }
+
+    if (check_binary_available(restore_name, &restore, argv0) == FIREWALL_SUCCESS) {
+        int status = iptables_jump_move(restore, chain, listing.copies);
+        os_free(restore);
+
+        if (status == 0) {
+            return JUMP_FIRST;
+        }
+
+        snprintf(log_msg, sizeof(log_msg), "Could not move the jump to %s to the top of %s (%s exit code %d).",
+                 IPTABLES_CHAIN, chain, restore_name, status);
+        write_debug_file(argv0, log_msg);
+    }
+
+    /* Without the move, a second jump at the top: the one below then never matches anything the first did not,
+     * and the next move deletes both. With the jump first already, the extra copies just stay. */
+    if (listing.first) {
+        return JUMP_FIRST;
+    }
+
+    return execute_command_with_retry(argv0, iptables, insert_cmd) == OS_SUCCESS ? JUMP_FIRST : JUMP_BELOW;
+}
+
 firewall_result_t try_iptables(const char *srcip, int action, int ip_version, const char *argv0) {
     char *iptables = NULL;
     const char *iptables_name = (ip_version == 4) ? "iptables" : "ip6tables";
+    const char *restore_name = (ip_version == 4) ? "iptables-restore" : "ip6tables-restore";
     lock_context_t lock_ctx = {
         .lock_path = LOCK_PATH,
         .lock_pid_path = LOCK_FILE,
@@ -235,19 +395,78 @@ firewall_result_t try_iptables(const char *srcip, int action, int ip_version, co
         return FIREWALL_EXECUTION_FAILED;
     }
 
-    // Determine argument for enable/disable
-    const char *arg = (action == ENABLE_COMMAND) ? "-I" : "-D";
-
     firewall_result_t final_result = FIREWALL_SUCCESS;
+    char *new_chain_cmd[] = {iptables, "-N", IPTABLES_CHAIN, NULL};
+    char *check_cmd[] = {iptables, "-C", IPTABLES_CHAIN, "-s", (char *)srcip, "-j", "DROP", NULL};
+    char *insert_cmd[] = {iptables, "-I", IPTABLES_CHAIN, "-s", (char *)srcip, "-j", "DROP", NULL};
+    char *delete_cmd[] = {iptables, "-D", IPTABLES_CHAIN, "-s", (char *)srcip, "-j", "DROP", NULL};
 
-    char *exec_cmd1[] = {iptables, (char *)arg, "INPUT", "-s", (char *)srcip, "-j", "DROP", NULL};
-    char *exec_cmd2[] = {iptables, (char *)arg, "FORWARD", "-s", (char *)srcip, "-j", "DROP", NULL};
+    if (action == ENABLE_COMMAND) {
+        const char *chains[] = {"INPUT", "FORWARD"};
 
-    if (execute_command_with_retry(argv0, iptables, exec_cmd1) != OS_SUCCESS) {
-        final_result = FIREWALL_EXECUTION_FAILED;
-    }
+        // Fails if the chain is there already; with the chain there, the check can only answer 0 or 1
+        iptables_status(iptables, new_chain_cmd, NULL);
 
-    if (execute_command_with_retry(argv0, iptables, exec_cmd2) != OS_SUCCESS) {
+        /* An insert is not idempotent: the rule already there (applied again after a restart, or kept across a
+         * reboot by a saved rule set) would get a second copy that the single delete leaves behind. A check that
+         * answered neither (it did not run, or kept meeting the xtables lock) says nothing: no insert then. */
+        int present = iptables_status(iptables, check_cmd, NULL);
+
+        if (present != 0 && present != 1) {
+            final_result = FIREWALL_EXECUTION_FAILED;
+        } else {
+            bool missing = false;   // the rule would not apply on a chain
+            bool unknown = false;   // a chain could not be listed
+            bool below = false;     // the rule applies after other rules on a chain
+
+            for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
+                switch (iptables_jump_first(iptables, restore_name, chains[i], argv0)) {
+                case JUMP_FIRST:
+                    break;
+                case JUMP_BELOW:
+                    below = true;
+                    break;
+                case JUMP_MISSING:
+                    missing = true;
+                    break;
+                case JUMP_UNKNOWN:
+                    unknown = true;
+                    break;
+                }
+            }
+
+            char log_msg[OS_MAXSTR];
+
+            if (missing || ((unknown || below) && present != 0)) {
+                /* A rule that cannot be reached is not kept (a rule already there is removed): the method fails, so
+                 * the next method of the chain blocks alone, and the disable, not finding the rule here, goes on to
+                 * it too. A new rule is not inserted either while a chain could not be listed, or while its jump is
+                 * below other rules, where an ACCEPT could let the address through. */
+                if (present == 0) {
+                    execute_command_with_retry(argv0, iptables, delete_cmd);
+                }
+                final_result = FIREWALL_EXECUTION_FAILED;
+            } else {
+                if (below || unknown) {
+                    /* Applied again with a jump that could not be put first, or whose chain could not be listed:
+                     * the block stays as it was, rather than removing it or adding the next method on top of it */
+                    snprintf(log_msg, sizeof(log_msg), "%s: the jump to %s could not be made the first rule of INPUT "
+                             "and FORWARD; rules above it apply before the block of %s.", iptables_name,
+                             IPTABLES_CHAIN, srcip);
+                    write_debug_file(argv0, log_msg);
+                }
+
+                if (present == 0) {
+                    snprintf(log_msg, sizeof(log_msg), "Rule for %s already in %s %s, not added again.", srcip,
+                             iptables_name, IPTABLES_CHAIN);
+                    write_debug_file(argv0, log_msg);
+                } else if (execute_command_with_retry(argv0, iptables, insert_cmd) != OS_SUCCESS) {
+                    final_result = FIREWALL_EXECUTION_FAILED;
+                }
+            }
+        }
+    } else if (execute_command_with_retry(argv0, iptables, delete_cmd) != OS_SUCCESS) {
+        // Already gone: fails as before, so the next method of the chain is tried
         final_result = FIREWALL_EXECUTION_FAILED;
     }
 
