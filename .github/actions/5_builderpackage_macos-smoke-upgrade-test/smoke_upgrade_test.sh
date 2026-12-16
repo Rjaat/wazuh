@@ -99,6 +99,9 @@ main(){
     fi
 
     install_agent $old_version
+    # 5.x packages do not read /tmp/wazuh_envs, so the agent keeps the MANAGER_IP placeholder
+    # and does not start. Set a dummy address, as the Linux upgrade test does.
+    sed -i '' 's/MANAGER_IP/1.1.1.1/g' "$ossec_path/etc/ossec.conf"
     start_wazuh_agent
 
     log_info "Perform upgrade"
